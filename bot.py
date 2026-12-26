@@ -15,7 +15,15 @@ from telegram.ext import (
     filters,
 )
 
-from config import BOT_TOKEN, GEMINI_API_KEY, GEMINI_MODEL, DB_PATH
+from config import (
+    BOT_TOKEN,
+    GEMINI_API_KEY,
+    GEMINI_MODEL,
+    SUPABASE_DB_URL,
+    WEBHOOK_URL,
+    WEBHOOK_SECRET,
+    PORT,
+)
 from database import StationeryDatabase
 from ocr_service import StationeryAIService
 
@@ -25,7 +33,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-db = StationeryDatabase(DB_PATH)
+db = StationeryDatabase(SUPABASE_DB_URL)
 ai_service = StationeryAIService(api_key=GEMINI_API_KEY, model=GEMINI_MODEL)
 
 BTN_OCR = "📷 ፎቶ ወደ ጽሁፍ (OCR)"
@@ -134,7 +142,8 @@ async def show_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     buttons = []
     lines = ["*የቅርብ ጊዜ የተቀመጡ ሰነዶች:*\n"]
     for row in docs:
-        lines.append(f"• #{row['id']} — {row['title']} ({row['created_at'][:10]})")
+        created_str = str(row["created_at"])[:10]
+        lines.append(f"• #{row['id']} — {row['title']} ({created_str})")
         buttons.append(
             [InlineKeyboardButton(f"ክፈት #{row['id']}: {row['title'][:25]}", callback_data=f"open:{row['id']}")]
         )
@@ -320,8 +329,18 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(CallbackQueryHandler(handle_callback))
 
-    logger.info("Stationery Smart Bot is running...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    webhook_path = "webhook"
+    full_webhook_url = f"{WEBHOOK_URL}/{webhook_path}"
+
+    logger.info("Starting Stationery Smart Bot webhook on port %s -> %s", PORT, full_webhook_url)
+    app.run_webhook(
+        listen="0.0.0.0",
+        port=PORT,
+        url_path=webhook_path,
+        webhook_url=full_webhook_url,
+        secret_token=WEBHOOK_SECRET,
+        allowed_updates=Update.ALL_TYPES,
+    )
 
 
 if __name__ == "__main__":
