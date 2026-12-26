@@ -1,95 +1,104 @@
-import sqlite3
-from datetime import datetime
-from typing import List, Tuple, Optional
+import json
+from datetime import datetime, timezone
+from typing import Any, Optional
+import psycopg
+from psycopg.rows import dict_row
 
 
 class StationeryDatabase:
-    def __init__(self, db_path: str):
-        self.db_path = db_path
+    def __init__(self, db_url: str):
+        if not db_url:
+            raise ValueError("SUPABASE_DB_URL is missing.")
+        self.db_url = db_url
         self._init_db()
 
-    def _get_connection(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        return conn
+    def _get_connection(self):
+        return psycopg.connect(self.db_url, row_factory=dict_row)
 
     def _init_db(self) -> None:
         with self._get_connection() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS users (
-                    user_id INTEGER PRIMARY KEY,
-                    username TEXT,
-                    full_name TEXT,
-                    created_at TEXT NOT NULL
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS users (
+                        user_id BIGINT PRIMARY KEY,
+                        username TEXT,
+                        first_name TEXT,
+                        created_at TIMESTAMPTZ NOT NULL
+                    );
+                    """
                 )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS documents (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id INTEGER NOT NULL,
-                    doc_type TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    FOREIGN KEY (user_id) REFERENCES users (user_id)
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS documents (
+                        id SERIAL PRIMARY KEY,
+                        user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                        doc_type TEXT NOT NULL,
+                        extracted_text TEXT NOT NULL,
+                        created_at TIMESTAMPTZ NOT NULL
+                    );
+                    """
                 )
-                """
-            )
             conn.commit()
 
-    def upsert_user(self, user_id: int, username: Optional[str], full_name: str) -> None:
-        now = datetime.utcnow().isoformat()
+    def upsert_user(
+        self,
+        user_id: int,
+        username: Optional[str],
+        first_name: Optional[str],
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
         with self._get_connection() as conn:
-            conn.execute(
-                """
-                INSERT INTO users (user_id, username, full_name, created_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    username = excluded.username,
-                    full_name = excluded.full_name
-                """,
-                (user_id, username or "", full_name or "", now),
-            )
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO users (user_id, username, first_name, created_at)
+                    VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (user_id) DO UPDATE SET
+                        username = EXCLUDED.username,
+                        first_name = EXCLUDED.first_name;
+                    """,
+                    (user_id, username, first_name, now),
+                )
             conn.commit()
 
-    def save_document(self, user_id: int, doc_type: str, title: str, content: str) -> int:
-        now = datetime.utcnow().isoformat()
+    def save_document(
+        self,
+        user_id: int,
+        doc_type: str,
+        extracted_text: str,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> int:
+        now = datetime.now(timezone.utc).isoformat()
+        payload_text = extracted_text
+        if metadata:
+            payload_text = f"{extracted_text}\n\n[meta]: {json.dumps(metadata, ensure_ascii=False)}"
         with self._get_connection() as conn:
-            cursor = conn.execute(
-                """
-                INSERT INTO documents (user_id, doc_type, title, content, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (user_id, doc_type, title, content, now),
-            )
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO documents (user_id, doc_type, extracted_text, created_at)
+                    VALUES (%s, %s, %s, %s)
+                    RETURNING id;
+                    """,
+                    (user_id, doc_type, payload_text, now),
+                )
+                row = cur.fetchone()
             conn.commit()
-            return int(cursor.lastrowid)
+        return int(row["id"]) if row else 0
 
-    def get_recent_documents(self, user_id: int, limit: int = 5) -> List[sqlite3.Row]:
+    def get_recent_documents(self, user_id: int, limit: int = 5) -> list[dict[str, Any]]:
         with self._get_connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, doc_type, title, content, created_at
-                FROM documents
-                WHERE user_id = ?
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (user_id, limit),
-            ).fetchall()
-            return list(rows)
-
-    def get_document_by_id(self, doc_id: int, user_id: int) -> Optional[sqlite3.Row]:
-        with self._get_connection() as conn:
-            row = conn.execute(
-                """
-                SELECT id, doc_type, title, content, created_at
-                FROM documents
-                WHERE id = ? AND user_id = ?
-                """,
-                (doc_id, user_id),
-            ).fetchone()
-            return row
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, doc_type, extracted_text, created_at
+                    FROM documents
+                    WHERE user_id = %s
+                    ORDER BY id DESC
+                    LIMIT %s;
+                    """,
+                    (user_id, limit),
+                )
+                rows = cur.fetchall()
+        return [dict(r) for r in rows]
